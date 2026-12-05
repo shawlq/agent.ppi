@@ -6,7 +6,10 @@ import importlib.util
 import json
 import logging
 import os
+import shutil
+import subprocess
 import sys
+import textwrap
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -82,6 +85,125 @@ def _proxy_to_robot_view(proxy: dict[str, Any], agent_name: str, mode: str) -> d
     }
 
 
+def _param_def(
+    name: str,
+    label: str,
+    default: Any,
+    *,
+    step: float | None = None,
+    min_v: float | None = None,
+    max_v: float | None = None,
+) -> dict[str, Any]:
+    item: dict[str, Any] = {
+        "name": name,
+        "label": label,
+        "type": "number",
+        "default": default,
+    }
+    if step is not None:
+        item["step"] = step
+    if min_v is not None:
+        item["min"] = min_v
+    if max_v is not None:
+        item["max"] = max_v
+    return item
+
+
+def _enrich_action_params(action: dict[str, Any]) -> dict[str, Any]:
+    """Expose every calibratable field in action.params for the console UI."""
+    out = dict(action)
+    existing = list(out.get("params") or [])
+    by_name = {
+        str(p.get("name")): dict(p)
+        for p in existing
+        if isinstance(p, dict) and p.get("name")
+    }
+    kind = str(out.get("kind") or "")
+    fn = str(out.get("function") or "")
+    cost_default = float(out.get("cost_time_sec") or 1.0)
+    is_turn = fn in ("turn_left", "turn_right") or "angle_deg" in by_name
+
+    def upsert(spec: dict[str, Any]) -> None:
+        name = str(spec["name"])
+        if name in by_name:
+            cur = by_name[name]
+            for key, val in spec.items():
+                cur.setdefault(key, val)
+            by_name[name] = cur
+        else:
+            by_name[name] = spec
+
+    if kind == "velocity":
+        vel = out.get("velocity") or {}
+        upsert(_param_def("x", "x cm/s", float(vel.get("x", 0.0)), step=0.5, min_v=-20, max_v=20))
+        upsert(_param_def("y", "y cm/s", float(vel.get("y", 0.0)), step=0.5, min_v=-20, max_v=20))
+        upsert(
+            _param_def(
+                "yaw_rate_deg",
+                "角速度 °/s",
+                float(vel.get("yaw_rate_deg", 0.0)),
+                step=1.0,
+                min_v=-51,
+                max_v=51,
+            )
+        )
+        upsert(
+            _param_def(
+                "cost_time_sec",
+                "90°时长 s" if is_turn else "时长 s",
+                cost_default,
+                step=0.1,
+                min_v=0.2,
+            )
+        )
+        if is_turn:
+            upsert(_param_def("angle_deg", "角度 °", 90, step=1, min_v=1, max_v=360))
+    else:
+        # action_group / sim_command: always allow duration override for online tuning
+        upsert(
+            _param_def(
+                "cost_time_sec",
+                "90°时长 s" if is_turn else "时长 s",
+                cost_default,
+                step=0.1,
+                min_v=0.2,
+            )
+        )
+        if is_turn:
+            upsert(_param_def("angle_deg", "角度 °", 90, step=1, min_v=1, max_v=360))
+
+    preferred = (
+        ["x", "y", "yaw_rate_deg", "angle_deg", "cost_time_sec"]
+        if kind == "velocity"
+        else ["angle_deg", "cost_time_sec"]
+    )
+    ordered: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for name in preferred:
+        if name in by_name:
+            ordered.append(by_name[name])
+            seen.add(name)
+    # Keep any extra declared params after the preferred calibration fields.
+    for p in existing:
+        name = str(p.get("name") or "")
+        if name and name in by_name and name not in seen:
+            ordered.append(by_name[name])
+            seen.add(name)
+    for name, spec in by_name.items():
+        if name not in seen:
+            ordered.append(spec)
+            seen.add(name)
+
+    out["params"] = ordered
+    return out
+
+
+def _enrich_actions(actions: list[Any]) -> list[dict[str, Any]]:
+    return [
+        _enrich_action_params(a) if isinstance(a, dict) else a for a in actions
+    ]
+
+
 async def _close_client(client: Any) -> None:
     if client is None:
         return
@@ -154,7 +276,9 @@ async def load_agent(app: FastAPI, agent_name: str) -> dict[str, Any]:
 
     app.state.agent_name = agent_name
     app.state.proxy = proxy
-    app.state.actions = {"actions": list(proxy.get("actions") or [])}
+    app.state.actions = {
+        "actions": _enrich_actions(list(proxy.get("actions") or []))
+    }
     app.state.mode = client_mode if agent_name == "sim_agent" else mode
     app.state.robot = _proxy_to_robot_view(proxy, agent_name, app.state.mode)
     app.state.client = new_client
@@ -193,6 +317,173 @@ class ConnectBody(BaseModel):
 
 class LoadAgentBody(BaseModel):
     name: str
+
+
+class StanceBody(BaseModel):
+    roll_deg: float | None = None
+    pitch_deg: float | None = None
+    yaw: float | None = None
+    height: float | None = None
+    x_shift: float | None = None
+    stance_x: float | None = None
+    stance_y: float | None = None
+    run_time: float | None = None
+
+
+class ServoDeviationBody(BaseModel):
+    deviations: dict[str, int] = Field(default_factory=dict)
+    save: bool = False
+
+
+class ServoPulseBody(BaseModel):
+    id: int
+    pulse: int = 1500
+    time_ms: int = 500
+
+
+class ServoResetBody(BaseModel):
+    ids: list[int] | None = None
+
+
+SERVO_LEGEND: list[dict[str, Any]] = [
+    {"id": 1, "label": "右前上 FR1", "leg": "FR"},
+    {"id": 2, "label": "右前下 FR2", "leg": "FR"},
+    {"id": 3, "label": "左前上 FL1", "leg": "FL"},
+    {"id": 4, "label": "左前下 FL2", "leg": "FL"},
+    {"id": 5, "label": "右后上 BR1", "leg": "BR"},
+    {"id": 6, "label": "右后下 BR2", "leg": "BR"},
+    {"id": 7, "label": "左后上 BL1", "leg": "BL"},
+    {"id": 8, "label": "左后下 BL2", "leg": "BL"},
+    {"id": 9, "label": "臂/爪 9", "leg": "ARM"},
+    {"id": 10, "label": "臂 10", "leg": "ARM"},
+    {"id": 11, "label": "臂 11", "leg": "ARM"},
+]
+
+
+def _ssh_cfg(proxy: dict[str, Any], robot: dict[str, Any]) -> dict[str, str]:
+    ssh = proxy.get("ssh") if isinstance(proxy.get("ssh"), dict) else {}
+    host = str(robot.get("robot_host") or robot.get("ip") or proxy.get("ip") or "")
+    pw_env = str(ssh.get("password_env") or "PPI_SSH_PASSWORD")
+    return {
+        "host": host,
+        "user": str(ssh.get("user") or os.environ.get("PPI_SSH_USER") or "pi"),
+        "docker": str(ssh.get("docker") or os.environ.get("PPI_DOCKER_NAME") or "puppypi"),
+        # Official PuppyPi default; override with PPI_SSH_PASSWORD when needed.
+        "password": os.environ.get(pw_env)
+        or os.environ.get("PPI_SSH_PASSWORD")
+        or "raspberrypi",
+    }
+
+
+def _ssh_docker_python(proxy: dict[str, Any], robot: dict[str, Any], py_code: str) -> dict[str, Any]:
+    """Run a short Python snippet inside the robot's puppypi container via SSH."""
+    cfg = _ssh_cfg(proxy, robot)
+    if not cfg["host"]:
+        raise RuntimeError("robot host empty; load ppi_agent first")
+    remote_py = textwrap.dedent(py_code).strip() + "\n"
+    docker_cmd = (
+        f"docker exec -i -u ubuntu -w /home/ubuntu {cfg['docker']} "
+        f"/bin/bash -lc {json.dumps('python3 -')}"
+    )
+    ssh_cmd = [
+        "ssh",
+        "-o",
+        "StrictHostKeyChecking=no",
+        "-o",
+        "ConnectTimeout=8",
+        f"{cfg['user']}@{cfg['host']}",
+        docker_cmd,
+    ]
+    env = os.environ.copy()
+    if cfg["password"]:
+        if not shutil.which("sshpass"):
+            raise RuntimeError(
+                "需要 sshpass，或配置免密 SSH；也可 export PPI_SSH_PASSWORD=..."
+            )
+        ssh_cmd = ["sshpass", "-p", cfg["password"], *ssh_cmd]
+    proc = subprocess.run(
+        ssh_cmd,
+        input=remote_py,
+        capture_output=True,
+        text=True,
+        timeout=40,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(err or f"ssh/docker exit {proc.returncode}")
+    out = (proc.stdout or "").strip()
+    # Last JSON line is the payload.
+    for line in reversed(out.splitlines()):
+        line = line.strip()
+        if line.startswith("{") and line.endswith("}"):
+            return json.loads(line)
+    raise RuntimeError(f"no JSON in remote output:\n{out}")
+
+
+def _read_servo_deviations(proxy: dict[str, Any], robot: dict[str, Any]) -> dict[str, Any]:
+    return _ssh_docker_python(
+        proxy,
+        robot,
+        """
+        import json, sys
+        sys.path.insert(0, "/home/ubuntu/software/puppypi_control")
+        from servo_controller import getServoDeviation
+        path = "/home/ubuntu/software/puppypi_control/servo_deviation.json"
+        file_vals = {}
+        try:
+            with open(path, encoding="utf-8") as f:
+                file_vals = {str(k): int(v) for k, v in json.load(f).items()}
+        except Exception as e:
+            file_vals = {"_error": str(e)}
+        live = {}
+        for i in range(1, 12):
+            try:
+                live[str(i)] = int(getServoDeviation(i))
+            except Exception as e:
+                live[str(i)] = None
+        print(json.dumps({"ok": True, "file": file_vals, "live": live, "path": path}))
+        """,
+    )
+
+
+def _apply_servo_deviations(
+    proxy: dict[str, Any],
+    robot: dict[str, Any],
+    deviations: dict[str, int],
+    *,
+    save: bool,
+) -> dict[str, Any]:
+    payload = json.dumps({str(k): int(v) for k, v in deviations.items()})
+    save_flag = "True" if save else "False"
+    return _ssh_docker_python(
+        proxy,
+        robot,
+        f"""
+        import json, sys
+        sys.path.insert(0, "/home/ubuntu/software/puppypi_control")
+        from servo_controller import setServoDeviation, saveServoDeviation, getServoDeviation, updatePulse
+        vals = json.loads({payload!r})
+        applied = {{}}
+        for k, v in vals.items():
+            sid = int(k)
+            dev = max(-100, min(100, int(v)))
+            setServoDeviation(sid, dev)
+            try:
+                updatePulse(sid)
+            except Exception:
+                pass
+            applied[str(sid)] = int(getServoDeviation(sid))
+        saved = False
+        if {save_flag}:
+            saveServoDeviation()
+            saved = True
+            path = "/home/ubuntu/software/puppypi_control/servo_deviation.json"
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({{str(i): int(getServoDeviation(i)) for i in range(1, 12)}}, f)
+        print(json.dumps({{"ok": True, "applied": applied, "saved": saved}}))
+        """,
+    )
 
 
 @asynccontextmanager
@@ -285,6 +576,126 @@ async def api_agents_load(body: LoadAgentBody, request: Request) -> JSONResponse
 @app.get("/api/actions")
 def api_actions(request: Request) -> JSONResponse:
     return JSONResponse(request.app.state.actions)
+
+
+@app.get("/api/stance")
+def api_stance_get(request: Request) -> JSONResponse:
+    if request.app.state.client is None or not request.app.state.agent_name:
+        raise HTTPException(status_code=400, detail="load an agent first")
+    client = request.app.state.client
+    if hasattr(client, "get_stance"):
+        return JSONResponse(client.get_stance())
+    return JSONResponse(
+        {
+            "ok": False,
+            "supported": False,
+            "detail": "agent has no get_stance",
+        }
+    )
+
+
+@app.post("/api/stance")
+async def api_stance_set(body: StanceBody, request: Request) -> JSONResponse:
+    if request.app.state.client is None or not request.app.state.agent_name:
+        raise HTTPException(status_code=400, detail="load an agent first")
+    client = request.app.state.client
+    if not hasattr(client, "set_stance"):
+        raise HTTPException(status_code=400, detail="agent has no set_stance")
+    updates = {k: v for k, v in body.model_dump().items() if v is not None}
+    try:
+        result = await client.set_stance(updates)
+        return JSONResponse(result)
+    except Exception as e:
+        logger.exception("set stance failed")
+        raise HTTPException(status_code=502, detail=str(e)) from e
+
+
+@app.get("/api/servos")
+def api_servos_get(request: Request) -> JSONResponse:
+    if request.app.state.client is None or request.app.state.agent_name != "ppi_agent":
+        raise HTTPException(status_code=400, detail="load ppi_agent first")
+    try:
+        data = _read_servo_deviations(request.app.state.proxy, request.app.state.robot)
+        return JSONResponse(
+            {
+                "ok": True,
+                "supported": True,
+                "legend": SERVO_LEGEND,
+                "deviations": data.get("live") or data.get("file") or {},
+                "file": data.get("file") or {},
+                "live": data.get("live") or {},
+                "hint": (
+                    "狗第一人称：FR右前 FL左前 BR右后 BL左后。"
+                    "偏差范围 -100~100；已顶格需拆舵盘重装。"
+                    "向左倾：可试减小右侧(ID1/2)偏差或增大左侧(ID3/4)。"
+                ),
+            }
+        )
+    except Exception as e:
+        logger.exception("read servo deviation failed")
+        raise HTTPException(status_code=502, detail=str(e)) from e
+
+
+@app.post("/api/servos/deviation")
+def api_servos_deviation(body: ServoDeviationBody, request: Request) -> JSONResponse:
+    if request.app.state.client is None or request.app.state.agent_name != "ppi_agent":
+        raise HTTPException(status_code=400, detail="load ppi_agent first")
+    if not body.deviations:
+        raise HTTPException(status_code=400, detail="deviations required")
+    try:
+        clipped = {
+            str(int(k)): max(-100, min(100, int(v)))
+            for k, v in body.deviations.items()
+        }
+        result = _apply_servo_deviations(
+            request.app.state.proxy,
+            request.app.state.robot,
+            clipped,
+            save=bool(body.save),
+        )
+        return JSONResponse(result)
+    except Exception as e:
+        logger.exception("set servo deviation failed")
+        raise HTTPException(status_code=502, detail=str(e)) from e
+
+
+@app.post("/api/servos/pulse")
+async def api_servos_pulse(body: ServoPulseBody, request: Request) -> JSONResponse:
+    if request.app.state.client is None or request.app.state.agent_name != "ppi_agent":
+        raise HTTPException(status_code=400, detail="load ppi_agent first")
+    client = request.app.state.client
+    try:
+        result = await client.set_servo_pulse(body.id, body.pulse, body.time_ms)
+        return JSONResponse(result)
+    except Exception as e:
+        logger.exception("set servo pulse failed")
+        raise HTTPException(status_code=502, detail=str(e)) from e
+
+
+@app.post("/api/servos/reset")
+async def api_servos_reset(body: ServoResetBody, request: Request) -> JSONResponse:
+    if request.app.state.client is None or request.app.state.agent_name != "ppi_agent":
+        raise HTTPException(status_code=400, detail="load an agent first")
+    client = request.app.state.client
+    try:
+        result = await client.reset_servos(ids=body.ids)
+        return JSONResponse(result)
+    except Exception as e:
+        logger.exception("reset servos failed")
+        raise HTTPException(status_code=502, detail=str(e)) from e
+
+
+@app.post("/api/servos/go_home")
+async def api_servos_go_home(request: Request) -> JSONResponse:
+    if request.app.state.client is None or request.app.state.agent_name != "ppi_agent":
+        raise HTTPException(status_code=400, detail="load ppi_agent first")
+    client = request.app.state.client
+    try:
+        result = await client.go_home()
+        return JSONResponse(result)
+    except Exception as e:
+        logger.exception("go_home failed")
+        raise HTTPException(status_code=502, detail=str(e)) from e
 
 
 @app.get("/api/robot")

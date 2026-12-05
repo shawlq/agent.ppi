@@ -186,16 +186,16 @@ Browser
 
 1. 发布 `Velocity{x, y, yaw_rate}`（`yaw_rate` 为弧度）
 2. 等待 `duration_sec` 后发布全零速度停下
-3. 若 `params.angle_deg` 存在且 `|yaw_rate_deg| > 0`：  
-   `duration_sec = max(0.2, |angle_deg| / |yaw_rate_deg|)`  
-   （默认 90°、30°/s → 约 3s）
+3. 若 `params.angle_deg` 存在：  
+   `duration_sec = max(0.2, cost_time_sec * |angle_deg| / 90)`  
+   （`cost_time_sec` 为 90° 标定时长；默认 90°、20°/s → 约 4.5s）
 
 #### 左右转极性（真机实测）
 
 | function | `yaw_rate_deg` | 说明 |
 |----------|----------------|------|
-| `turn_left` | `+30` | 点击「左转」应对应机体左转 |
-| `turn_right` | `-30` | 与官方部分示例符号相反，以真机为准 |
+| `turn_left` | `+20` | 原地转（`x=0`），点击「左转」应对应机体左转 |
+| `turn_right` | `-20` | 与左转对称；过大角速度易摇晃摔倒 |
 
 ### 2.4 动作一览
 
@@ -224,8 +224,8 @@ Browser
 |--------|----------|---|--------------|----------|------|
 | 前进一步 | `forward` | `5.0` | `0` | 2.0s | — |
 | 后退一步 | `back` | `-5.0` | `0` | 2.0s | — |
-| 左转 | `turn_left` | `-5.0` | `+30` | 由角度推算 | `angle_deg`（默认 90） |
-| 右转 | `turn_right` | `-5.0` | `-30` | 由角度推算 | `angle_deg`（默认 90） |
+| 左转 | `turn_left` | `0.0` | `+20` | 4.5s（按角度缩放） | `angle_deg`（默认 90） |
+| 右转 | `turn_right` | `0.0` | `-20` | 4.5s（按角度缩放） | `angle_deg`（默认 90） |
 
 ### 2.5 未纳入 Console 的官方能力
 

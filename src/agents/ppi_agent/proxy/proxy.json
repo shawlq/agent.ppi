@@ -8,6 +8,7 @@
     "velocity": "/puppy_control/velocity",
     "pose": "/puppy_control/pose",
     "gait": "/puppy_control/gait",
+    "set_servo": "/puppy_control/setServo",
     "run_action_service": "/puppy_control/runActionGroup",
     "go_home_service": "/puppy_control/go_home"
   },
@@ -16,8 +17,14 @@
     "velocity": "puppy_control/Velocity",
     "pose": "puppy_control/Pose",
     "gait": "puppy_control/Gait",
+    "set_servo": "puppy_control/SetServo",
     "run_action": "puppy_control/SetRunActionName",
     "go_home": "std_srvs/Empty"
+  },
+  "ssh": {
+    "user": "pi",
+    "docker": "puppypi",
+    "password_env": "PPI_SSH_PASSWORD"
   },
   "actions": [
     {
@@ -58,9 +65,9 @@
       "action": "左转",
       "function": "turn_left",
       "kind": "velocity",
-      "cost_time_sec": 1.5,
+      "cost_time_sec": 4.5,
       "scene": "所有",
-      "velocity": { "x": -5.0, "y": 0.0, "yaw_rate_deg": 30.0 },
+      "velocity": { "x": 0.0, "y": 0.0, "yaw_rate_deg": 20.0 },
       "params": [
         { "name": "angle_deg", "label": "角度", "type": "number", "default": 90 }
       ]
@@ -69,7 +76,7 @@
       "action": "右转",
       "function": "turn_right",
       "kind": "velocity",
-      "cost_time_sec": 1.5,
+      "cost_time_sec": 4.5,
       "scene": "所有",
       "velocity": { "x": 0.0, "y": 0.0, "yaw_rate_deg": -20.0 },
       "params": [

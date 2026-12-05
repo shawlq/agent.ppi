@@ -36,8 +36,8 @@
       "action": "左转",
       "function": "turn_left",
       "kind": "velocity",
-      "cost_time_sec": 2.0,
-      "velocity": { "x": -5.0, "y": 0.0, "yaw_rate_deg": 30.0 },
+      "cost_time_sec": 4.5,
+      "velocity": { "x": 0.0, "y": 0.0, "yaw_rate_deg": 20.0 },
       "params": [
         {
           "name": "angle_deg",
@@ -51,8 +51,8 @@
       "action": "右转",
       "function": "turn_right",
       "kind": "velocity",
-      "cost_time_sec": 2.0,
-      "velocity": { "x": -5.0, "y": 0.0, "yaw_rate_deg": -30.0 },
+      "cost_time_sec": 4.5,
+      "velocity": { "x": 0.0, "y": 0.0, "yaw_rate_deg": -20.0 },
       "params": [
         {
           "name": "angle_deg",

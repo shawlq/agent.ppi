@@ -34,6 +34,31 @@ class SimAgentClient:
         self._ok = False
         self._callbacks: dict[str, MessageCallback] = {}
         self._tasks: dict[str, asyncio.Task[Any]] = {}
+        self._cancel = asyncio.Event()
+
+    def request_cancel(self) -> None:
+        self._cancel.set()
+
+    def clear_cancel(self) -> None:
+        self._cancel.clear()
+
+    async def stop_velocity(self) -> dict[str, Any]:
+        """Best-effort stop: cancel in-flight sleep; optionally send stand."""
+        self._cancel.set()
+        try:
+            stand = {
+                "function": "stand",
+                "params": {},
+                "cost_time_sec": 0.1,
+            }
+            body = {"topic": self.command_topic, "data": stand}
+            url = f"{self.base_url}/api/ros/command"
+            async with httpx.AsyncClient(timeout=2.0) as http:
+                await http.post(url, json=body)
+            return {"ok": True, "mode": "sim", "stopped": True}
+        except Exception as e:
+            logger.debug("sim stop_velocity: %s", e)
+            return {"ok": False, "mode": "sim", "stopped": False, "error": str(e)}
 
     @property
     def base_url(self) -> str:
@@ -100,16 +125,36 @@ class SimAgentClient:
             merged.update(params)
         return merged
 
+    async def _interruptible_sleep(self, duration: float) -> bool:
+        remaining = max(0.0, float(duration))
+        step = 0.05
+        while remaining > 0:
+            if self._cancel.is_set():
+                return True
+            dt = min(step, remaining)
+            await asyncio.sleep(dt)
+            remaining -= dt
+        return self._cancel.is_set()
+
     async def run_action(
         self, action_def: dict[str, Any], params: dict[str, Any] | None = None
     ) -> dict[str, Any]:
         fn = action_def.get("function")
         if not fn:
             raise ValueError("action missing function")
-        cost = float(action_def.get("cost_time_sec") or 1.0)
+        self.clear_cancel()
+        merged = self._merge_params(action_def, params)
+        if "cost_time_sec" in merged:
+            cost = float(merged["cost_time_sec"])
+        else:
+            cost = float(action_def.get("cost_time_sec") or 1.0)
+        if "angle_deg" in merged:
+            cost = max(0.2, cost * (abs(float(merged["angle_deg"])) / 90.0))
+        else:
+            cost = max(0.2, cost)
         payload = {
             "function": fn,
-            "params": self._merge_params(action_def, params),
+            "params": merged,
             "cost_time_sec": cost,
         }
         body = {
@@ -129,7 +174,19 @@ class SimAgentClient:
             result = r.json() if r.content else {"ok": True}
 
         # Align queue timing with action cost (sim renders in parallel via WS).
-        await asyncio.sleep(min(cost, 30.0))
+        cancelled = await self._interruptible_sleep(min(cost, 30.0))
+        if cancelled:
+            return {
+                "ok": False,
+                "cancelled": True,
+                "mode": "sim",
+                "agent": "sim_agent",
+                "kind": action_def.get("kind", "sim_command"),
+                "function": fn,
+                "topic": self.command_topic,
+                "duration_sec": cost,
+                "sim": result,
+            }
         return {
             "ok": True,
             "mode": "sim",
@@ -209,6 +266,19 @@ class SimMockClient:
         self._ok = True
         self._callbacks: dict[str, MessageCallback] = {}
         self._tasks: dict[str, asyncio.Task[Any]] = {}
+        self._cancel = asyncio.Event()
+        self.stop_calls = 0
+
+    def request_cancel(self) -> None:
+        self._cancel.set()
+
+    def clear_cancel(self) -> None:
+        self._cancel.clear()
+
+    async def stop_velocity(self) -> dict[str, Any]:
+        self.stop_calls += 1
+        self._cancel.set()
+        return {"ok": True, "mode": "mock", "stopped": True}
 
     async def connect(self) -> None:
         self._ok = True
@@ -230,8 +300,30 @@ class SimMockClient:
     async def run_action(
         self, action_def: dict[str, Any], params: dict[str, Any] | None = None
     ) -> dict[str, Any]:
-        cost = float(action_def.get("cost_time_sec") or 1.0)
-        await asyncio.sleep(min(cost, 0.2))
+        self.clear_cancel()
+        params = params or {}
+        if "cost_time_sec" in params:
+            cost = float(params["cost_time_sec"])
+        else:
+            cost = float(action_def.get("cost_time_sec") or 1.0)
+        if "angle_deg" in params:
+            cost = max(0.2, cost * (abs(float(params["angle_deg"])) / 90.0))
+        remaining = min(cost, 0.2)
+        step = 0.05
+        while remaining > 0:
+            if self._cancel.is_set():
+                return {
+                    "ok": False,
+                    "cancelled": True,
+                    "mode": "mock",
+                    "agent": "sim_agent",
+                    "function": action_def.get("function"),
+                    "params": params or {},
+                    "duration_sec": cost,
+                }
+            dt = min(step, remaining)
+            await asyncio.sleep(dt)
+            remaining -= dt
         return {
             "ok": True,
             "mode": "mock",

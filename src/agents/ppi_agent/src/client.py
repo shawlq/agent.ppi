@@ -19,15 +19,16 @@ ACTION_GROUP_ALIASES: dict[str, str] = {
 
 # Official puppy_demo.py / function_call.py: Stand + Trot before velocity.
 # puppy_control boots in LieDown (height=-5); velocity alone walks while prone.
-_STAND_POSE: dict[str, float] = {
-    "roll": 0.0,
-    "pitch": 0.0,
+# UI / API use degrees for roll/pitch; ROS Pose expects radians.
+_DEFAULT_STANCE_UI: dict[str, float] = {
+    "roll_deg": 0.0,
+    "pitch_deg": 0.0,
     "yaw": 0.0,
     "height": -10.0,
     "x_shift": -0.6,
     "stance_x": 0.0,
     "stance_y": 0.0,
-    "run_time": 500,
+    "run_time": 500.0,
 }
 _TROT_GAIT: dict[str, float] = {
     "overlap_time": 0.2,
@@ -35,6 +36,21 @@ _TROT_GAIT: dict[str, float] = {
     "clearance_time": 0.0,
     "z_clearance": 5.0,
 }
+
+
+def _stance_ui_to_pose(ui: dict[str, float], *, run_time: float | None = None) -> dict[str, float]:
+    return {
+        "roll": math.radians(float(ui.get("roll_deg", 0.0))),
+        "pitch": math.radians(float(ui.get("pitch_deg", 0.0))),
+        "yaw": float(ui.get("yaw", 0.0)),
+        "height": float(ui.get("height", -10.0)),
+        "x_shift": float(ui.get("x_shift", -0.6)),
+        "stance_x": float(ui.get("stance_x", 0.0)),
+        "stance_y": float(ui.get("stance_y", 0.0)),
+        "run_time": float(
+            ui.get("run_time", 500.0) if run_time is None else run_time
+        ),
+    }
 
 MessageCallback = Callable[[str, dict[str, Any]], None]
 
@@ -71,6 +87,28 @@ class AgentClient(ABC):
 
     @abstractmethod
     async def unsubscribe_message(self, modality: str) -> None: ...
+
+    def get_stance(self) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "supported": False,
+            "stance": dict(_DEFAULT_STANCE_UI),
+            "hint": "当前 Agent 不支持站姿标定",
+        }
+
+    async def set_stance(self, updates: dict[str, Any] | None = None) -> dict[str, Any]:
+        return self.get_stance()
+
+    async def go_home(self) -> dict[str, Any]:
+        return {"ok": False, "supported": False, "detail": "unsupported"}
+
+    async def reset_servos(self, *, ids: list[int] | None = None) -> dict[str, Any]:
+        return {"ok": False, "supported": False, "detail": "unsupported"}
+
+    async def set_servo_pulse(
+        self, servo_id: int, pulse: int, time_ms: int = 500
+    ) -> dict[str, Any]:
+        return {"ok": False, "supported": False, "detail": "unsupported"}
 
 
 class _ImagePollMixin:
@@ -160,6 +198,63 @@ class MockClient(AgentClient):
         self._connected = True
         self._callbacks: dict[str, MessageCallback] = {}
         self._tasks: dict[str, asyncio.Task[Any]] = {}
+        self._cancel = asyncio.Event()
+        self.stop_calls = 0
+        self._stance_ui = dict(_DEFAULT_STANCE_UI)
+
+    def get_stance(self) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "supported": True,
+            "mode": "mock",
+            "stance": dict(self._stance_ui),
+            "hint": (
+                "左前承重过多、右后离地：优先上位机校准左前舵机；"
+                "软补偿可试 roll_deg>0（机身右倾卸左前）或略增 x_shift（后移重心）。"
+            ),
+        }
+
+    async def set_stance(self, updates: dict[str, Any] | None = None) -> dict[str, Any]:
+        if updates:
+            for key, val in updates.items():
+                if key in self._stance_ui:
+                    self._stance_ui[key] = float(val)
+        out = self.get_stance()
+        out["applied"] = True
+        return out
+
+    async def go_home(self) -> dict[str, Any]:
+        return {"ok": True, "mode": "mock", "supported": True}
+
+    async def reset_servos(self, *, ids: list[int] | None = None) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "mode": "mock",
+            "ids": ids or list(range(1, 12)),
+            "pulse": 1500,
+        }
+
+    async def set_servo_pulse(
+        self, servo_id: int, pulse: int, time_ms: int = 500
+    ) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "mode": "mock",
+            "id": int(servo_id),
+            "pulse": int(pulse),
+            "time": int(time_ms),
+        }
+
+    def request_cancel(self) -> None:
+        self._cancel.set()
+
+    def clear_cancel(self) -> None:
+        self._cancel.clear()
+
+    async def stop_velocity(self) -> dict[str, Any]:
+        self.stop_calls += 1
+        self._cancel.set()
+        return {"ok": True, "mode": "mock", "stopped": True}
 
     async def connect(self) -> None:
         self._connected = True
@@ -181,8 +276,24 @@ class MockClient(AgentClient):
     async def run_action(
         self, action_def: dict[str, Any], params: dict[str, Any] | None = None
     ) -> dict[str, Any]:
+        self.clear_cancel()
         cost = float(action_def.get("cost_time_sec") or 1.0)
-        await asyncio.sleep(min(cost, 0.35))
+        # Interruptible sleep so MotionController cancel is observable in tests.
+        remaining = min(cost, 0.35)
+        step = 0.05
+        while remaining > 0:
+            if self._cancel.is_set():
+                return {
+                    "ok": False,
+                    "cancelled": True,
+                    "mode": "mock",
+                    "agent": "ppi_agent",
+                    "function": action_def.get("function"),
+                    "params": params or {},
+                }
+            dt = min(step, remaining)
+            await asyncio.sleep(dt)
+            remaining -= dt
         return {
             "ok": True,
             "mode": "mock",
@@ -256,6 +367,7 @@ class RosbridgeClient(_ImagePollMixin, AgentClient):
         self.velocity_topic = topics.get("velocity", "/puppy_control/velocity")
         self.pose_topic = topics.get("pose", "/puppy_control/pose")
         self.gait_topic = topics.get("gait", "/puppy_control/gait")
+        self.set_servo_topic = topics.get("set_servo", "/puppy_control/setServo")
         self.run_action_type = types.get(
             "run_action", "puppy_control/SetRunActionName"
         )
@@ -263,12 +375,149 @@ class RosbridgeClient(_ImagePollMixin, AgentClient):
         self.velocity_type = types.get("velocity", "puppy_control/Velocity")
         self.pose_type = types.get("pose", "puppy_control/Pose")
         self.gait_type = types.get("gait", "puppy_control/Gait")
+        self.set_servo_type = types.get("set_servo", "puppy_control/SetServo")
         self._ros = None
         self._lock = asyncio.Lock()
         self._callbacks: dict[str, MessageCallback] = {}
         self._tasks: dict[str, asyncio.Task[Any]] = {}
+        self._cancel = asyncio.Event()
         # Stand+Trot applied once until action_group / reconnect (avoid go_home thrash).
         self._walk_stance_ready = False
+        self._stance_ui = dict(_DEFAULT_STANCE_UI)
+
+    def get_stance(self) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "supported": True,
+            "mode": "ros",
+            "stance": dict(self._stance_ui),
+            "hint": (
+                "左前承重过多、右后离地：先用官方上位机校准左前腿舵机偏差；"
+                "软补偿：roll_deg 略正（右倾）、x_shift 略增（后移）、height 略大如 -8～-7（更矮更稳）。"
+            ),
+        }
+
+    async def set_stance(self, updates: dict[str, Any] | None = None) -> dict[str, Any]:
+        if updates:
+            for key, val in updates.items():
+                if key in self._stance_ui:
+                    self._stance_ui[key] = float(val)
+        async with self._lock:
+            try:
+                self._ensure()
+            except ConnectionError:
+                await self.connect()
+            pose = _stance_ui_to_pose(self._stance_ui)
+            await asyncio.to_thread(
+                self._publish_once, self.pose_topic, self.pose_type, pose
+            )
+            await asyncio.to_thread(
+                self._publish_once, self.gait_topic, self.gait_type, dict(_TROT_GAIT)
+            )
+            self._walk_stance_ready = True
+        out = self.get_stance()
+        out["applied"] = True
+        out["pose"] = pose
+        return out
+
+    def _call_empty_service_sync(self, service_name: str, service_type: str) -> dict[str, Any]:
+        import roslibpy  # type: ignore
+
+        ros = self._ensure()
+        service = roslibpy.Service(ros, service_name, service_type)
+        result = service.call(roslibpy.ServiceRequest({}), timeout=30)
+        return dict(result) if result is not None else {"ok": True}
+
+    async def go_home(self) -> dict[str, Any]:
+        async with self._lock:
+            try:
+                self._ensure()
+            except ConnectionError:
+                await self.connect()
+            result = await asyncio.to_thread(
+                self._call_empty_service_sync,
+                self.go_home_service,
+                self.go_home_type,
+            )
+            # Force re-apply calibrated walk stance on next velocity.
+            self._walk_stance_ready = False
+        return {"ok": True, "mode": "ros", "service": self.go_home_service, "result": result}
+
+    async def set_servo_pulse(
+        self, servo_id: int, pulse: int, time_ms: int = 500
+    ) -> dict[str, Any]:
+        sid = int(servo_id)
+        pul = max(500, min(2500, int(pulse)))
+        dur = max(0, min(30000, int(time_ms)))
+        async with self._lock:
+            try:
+                self._ensure()
+            except ConnectionError:
+                await self.connect()
+            await asyncio.to_thread(
+                self._publish_once,
+                self.set_servo_topic,
+                self.set_servo_type,
+                {"id": sid, "pulse": pul, "time": dur},
+            )
+        return {
+            "ok": True,
+            "mode": "ros",
+            "id": sid,
+            "pulse": pul,
+            "time": dur,
+        }
+
+    async def reset_servos(self, *, ids: list[int] | None = None) -> dict[str, Any]:
+        """Match PC software「复位舵机」: all listed servos → pulse 1500."""
+        target_ids = ids or list(range(1, 12))
+        async with self._lock:
+            try:
+                self._ensure()
+            except ConnectionError:
+                await self.connect()
+
+            def _reset() -> None:
+                for sid in target_ids:
+                    self._publish_once(
+                        self.set_servo_topic,
+                        self.set_servo_type,
+                        {"id": int(sid), "pulse": 1500, "time": 1000},
+                    )
+                    time.sleep(0.05)
+                time.sleep(1.0)
+
+            await asyncio.to_thread(_reset)
+            self._walk_stance_ready = False
+        return {"ok": True, "mode": "ros", "ids": list(target_ids), "pulse": 1500}
+
+    def request_cancel(self) -> None:
+        """Signal in-flight velocity sleep to abort and zero velocity."""
+        self._cancel.set()
+
+    def clear_cancel(self) -> None:
+        self._cancel.clear()
+
+    async def stop_velocity(self) -> dict[str, Any]:
+        """Publish zero velocity immediately (best-effort emergency stop).
+
+        Must not await self._lock: run_action holds it during velocity sleep,
+        and cancel/emergency_stop must interrupt that path.
+        """
+        self._cancel.set()
+        try:
+            if self._ros is None or not self._ros.is_connected:
+                return {"ok": False, "mode": "ros", "stopped": False, "error": "not connected"}
+            await asyncio.to_thread(
+                self._publish_once,
+                self.velocity_topic,
+                self.velocity_type,
+                {"x": 0.0, "y": 0.0, "yaw_rate": 0.0},
+            )
+            return {"ok": True, "mode": "ros", "stopped": True}
+        except Exception as e:
+            logger.exception("stop_velocity failed")
+            return {"ok": False, "mode": "ros", "stopped": False, "error": str(e)}
 
     def _ws_url(self) -> str:
         return f"ws://{self.host}:{self.port}"
@@ -414,22 +663,35 @@ class RosbridgeClient(_ImagePollMixin, AgentClient):
 
         puppy_control boots in LieDown; VelocityFun reuses that pose → 趴下迈步.
         Calling go_home/pose every turn causes large gait swings and overshoot.
+        Uses the latest calibrated stance from set_stance / console.
         """
         if self._walk_stance_ready:
             return
         # Soft stand: no run_time stop pulse (avoids main-vs-current posture jerk).
-        pose = dict(_STAND_POSE)
-        pose["run_time"] = 0
+        pose = _stance_ui_to_pose(self._stance_ui, run_time=0)
         self._publish_once(self.pose_topic, self.pose_type, pose)
         self._publish_once(self.gait_topic, self.gait_type, dict(_TROT_GAIT))
         time.sleep(0.15)
         self._walk_stance_ready = True
+
+    async def _interruptible_sleep(self, duration: float) -> bool:
+        """Sleep in small slices; return True if cancel was requested."""
+        remaining = max(0.0, float(duration))
+        step = 0.05
+        while remaining > 0:
+            if self._cancel.is_set():
+                return True
+            dt = min(step, remaining)
+            await asyncio.sleep(dt)
+            remaining -= dt
+        return self._cancel.is_set()
 
     async def _run_velocity(
         self, action_def: dict[str, Any], params: dict[str, Any]
     ) -> dict[str, Any]:
         # Align with main tests/console/ros_client.py:
         # velocity from action_def.velocity; angle_deg only from explicit params.
+        self.clear_cancel()
         vel = dict(action_def.get("velocity") or {})
         if "x" in params:
             vel["x"] = float(params["x"])
@@ -442,14 +704,18 @@ class RosbridgeClient(_ImagePollMixin, AgentClient):
         y = float(vel.get("y", 0.0))
         yaw_deg = float(vel.get("yaw_rate_deg", 0.0))
         yaw_rate = math.radians(yaw_deg)
-        # Open-loop turn timing: do NOT use angle/yaw_rate_deg.
-        # That formula assumes the body tracks nominal °/s exactly; on PuppyPi
-        # (x=-5 + yaw) 90/30=3s was measured ~180°. Treat cost_time_sec as the
-        # calibrated duration for a 90° turn, then scale by angle/90.
-        cost = float(action_def.get("cost_time_sec") or 2.0)
+        # Open-loop turn timing: prefer console/params cost_time_sec override.
+        # For turns, cost_time_sec is the calibrated duration for 90°, then
+        # scale by angle/90 when angle_deg is present.
+        if "cost_time_sec" in params:
+            cost = float(params["cost_time_sec"])
+        else:
+            cost = float(action_def.get("cost_time_sec") or 2.0)
         if "angle_deg" in params:
             angle = abs(float(params["angle_deg"]))
             cost = max(0.2, cost * (angle / 90.0))
+        else:
+            cost = max(0.2, cost)
 
         await asyncio.to_thread(self._ensure_walk_stance_sync)
 
@@ -461,8 +727,19 @@ class RosbridgeClient(_ImagePollMixin, AgentClient):
             )
 
         await asyncio.to_thread(_publish_vel, x, y, yaw_rate)
-        await asyncio.sleep(cost)
+        cancelled = await self._interruptible_sleep(cost)
         await asyncio.to_thread(_publish_vel, 0.0, 0.0, 0.0)
+        if cancelled:
+            return {
+                "ok": False,
+                "cancelled": True,
+                "mode": "ros",
+                "agent": "ppi_agent",
+                "kind": "velocity",
+                "function": action_def.get("function"),
+                "velocity": {"x": x, "y": y, "yaw_rate_deg": yaw_deg},
+                "duration_sec": cost,
+            }
         return {
             "ok": True,
             "mode": "ros",

@@ -31,6 +31,40 @@
       <p id="action-status" class="hint action-status"></p>
     </section>
 
+    <section class="panel-section" id="servo-section">
+      <button id="servo-toggle" class="toggle" type="button" aria-expanded="true">
+        舵机偏差标定 <span class="chevron">▾</span>
+      </button>
+      <div id="servo-body" class="stance-body">
+        <p id="servo-hint" class="hint">加载 ppi_agent 后读取/调整腿部舵机偏差</p>
+        <div id="servo-fields" class="servo-fields"></div>
+        <div class="stance-actions servo-actions">
+          <button id="servo-reload" type="button" class="btn-ghost">读取</button>
+          <button id="servo-apply" type="button" class="btn-connect">应用偏差</button>
+          <button id="servo-save" type="button" class="btn-connect">保存到板</button>
+        </div>
+        <div class="stance-actions servo-actions">
+          <button id="servo-reset-mid" type="button" class="btn-ghost">复位舵机1500</button>
+          <button id="servo-go-home" type="button" class="btn-ghost">go_home</button>
+          <button id="servo-stand" type="button" class="btn-ghost">站立动作</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel-section" id="stance-section">
+      <button id="stance-toggle" class="toggle" type="button" aria-expanded="false">
+        站姿标定 <span class="chevron">▾</span>
+      </button>
+      <div id="stance-body" class="stance-body collapsed">
+        <p id="stance-hint" class="hint">软姿态补偿（治不了单腿虚撑）</p>
+        <div id="stance-fields" class="stance-fields"></div>
+        <div class="stance-actions">
+          <button id="stance-apply" type="button" class="btn-connect">应用站姿</button>
+          <button id="stance-reset" type="button" class="btn-ghost">恢复默认</button>
+        </div>
+      </div>
+    </section>
+
     <section class="panel-section">
       <button id="actions-toggle" class="toggle" type="button" aria-expanded="true">
         指令列表 <span class="chevron">▾</span>
@@ -52,7 +86,7 @@
   </aside>
 
   <div id="toast-host" class="toast-host" aria-live="polite"></div>
-  <div id="hint-bar" class="hint-bar">加载 Agent → 选择动作 → 入队执行</div>
+  <div id="hint-bar" class="hint-bar">加载 Agent → 改参数在线标定 → 入队执行</div>
 
   <script type="module" src="/static/js/main.js"></script>
 </body>

@@ -8,18 +8,29 @@ import logging
 logger = logging.getLogger(__name__)
 
 _MOCK_ENV = {
-    "summary": "室内平坦地面，前方约1米处疑似有人站立",
-    "objects": [{"name": "person", "where": "front", "dist_m": 1.0}],
+    "summary": "室内平坦地面，前方开阔，未见明显障碍",
+    "objects": [],
     "terrain": "indoor_flat",
-    "affordances": ["greet", "observe", "approach"],
+    "free_space": {
+        "front": "clear",
+        "left": "unknown",
+        "right": "clear",
+        "rear": "unknown",
+    },
+    "affordances": ["observe", "explore"],
+    "hazards": [],
+    "confidence": 0.75,
     "raw": "mock vision",
 }
 
-_MOCK_ACTIONS = [
-    {"function": "stand", "params": {}},
-    {"function": "sit", "params": {}},
-    {"function": "nod", "params": {}},
-]
+_MOCK_DECISION = {
+    "behavior": "EXPLORE",
+    "intent": "move_to_open_space",
+    "target": {"direction": "front", "distance_m": 0.5},
+    "interaction": None,
+    "priority": "normal",
+    "reason": "mock: 前方可通行，短距探索",
+}
 
 
 class MockVLM:
@@ -36,17 +47,19 @@ class MockLLM:
 
     async def complete(self, prompt: str) -> str:
         _ = prompt
-        candidates = ["stand", "sit", "nod", "bow", "forward"]
-        chosen = [
-            fn
-            for fn in candidates
-            if f'"function": "{fn}"' in prompt or f'"{fn}"' in prompt
-        ]
-        if len(chosen) >= 3:
-            actions = [{"function": fn, "params": {}} for fn in chosen[:3]]
+        # Prefer IDLE when prompt already suggests idle/stable.
+        text = prompt or ""
+        if "IDLE" in text and "没有需要主动移动" in text:
+            decision = {
+                "behavior": "IDLE",
+                "intent": "observe",
+                "target": None,
+                "interaction": None,
+                "priority": "low",
+                "reason": "mock: idle",
+            }
         else:
-            actions = list(_MOCK_ACTIONS)
-        return json.dumps(
-            {"reason": "mock: 按白名单挑前几个动作", "actions": actions},
-            ensure_ascii=False,
-        )
+            decision = dict(_MOCK_DECISION)
+            # Fix JSON null for Python None in copy — already using null via dumps of dict with None
+            decision["interaction"] = None
+        return json.dumps(decision, ensure_ascii=False)

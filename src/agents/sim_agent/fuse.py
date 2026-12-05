@@ -1,4 +1,4 @@
-"""Fuse RuntimeContext + VLM output into the LLM action prompt."""
+"""Fuse RuntimeContext + VLM output (+ optional WorldState) into LLM decision prompt."""
 
 from __future__ import annotations
 
@@ -50,26 +50,39 @@ def build_action_prompt(
     identity: str,
     environment: str,
     history: str,
-    allowed_actions: str,
+    world: str = "（暂无）",
+    allowed_actions: str = "",
 ) -> str:
+    # allowed_actions kept for backward compat with old templates.
     return render_template(
         template,
         identity=identity,
         environment=environment,
         history=history,
-        allowed_actions=allowed_actions,
+        world=world,
+        allowed_actions=allowed_actions or "（高层决策模式：不直接选用底层动作）",
     )
 
 
-def fuse_prompt(context: Any, env_raw: str, env_obj: dict[str, Any] | None = None) -> str:
-    """Registered callback: context + VLM → LLM prompt string."""
+def fuse_prompt(
+    context: Any,
+    env_raw: str,
+    env_obj: dict[str, Any] | None = None,
+    world: dict[str, Any] | None = None,
+) -> str:
+    """Registered callback: context + VLM (+ world) → LLM prompt string."""
     parsed = env_obj if env_obj is not None else extract_json_object(env_raw)
     env_text = environment_to_text(parsed if parsed is not None else env_raw)
     sections = context.to_prompt_sections()
+    if world is None:
+        world_text = "（暂无）"
+    else:
+        world_text = json.dumps(world, ensure_ascii=False, indent=2)
     return build_action_prompt(
         _ACTION_TEMPLATE,
         identity=sections["identity"],
         environment=env_text,
         history=sections["history"],
-        allowed_actions=sections["allowed_actions"],
+        world=world_text,
+        allowed_actions=sections.get("allowed_actions", ""),
     )

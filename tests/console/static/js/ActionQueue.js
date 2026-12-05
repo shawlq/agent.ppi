@@ -21,16 +21,34 @@ export class ActionQueue {
     this._idSeq = 1;
   }
 
+  _resolveCost(actionDef, params) {
+    const raw =
+      params && params.cost_time_sec != null
+        ? Number(params.cost_time_sec)
+        : Number(actionDef.cost_time_sec);
+    let cost = Number.isFinite(raw) ? raw : 1;
+    if (params && params.angle_deg != null) {
+      const angle = Math.abs(Number(params.angle_deg));
+      if (Number.isFinite(angle)) {
+        cost = Math.max(0.2, cost * (angle / 90));
+      }
+    } else {
+      cost = Math.max(0.2, cost);
+    }
+    return Math.round(cost * 1000) / 1000;
+  }
+
   enqueue(actionDef, params, times) {
     const n = Math.max(1, Math.floor(Number(times) || 1));
+    const merged = { ...params };
     const item = {
       id: this._idSeq++,
       label: actionDef.action,
       function: actionDef.function,
-      params: { ...params },
+      params: merged,
       times: n,
       remaining: n,
-      cost: actionDef.cost_time_sec,
+      cost: this._resolveCost(actionDef, merged),
       status: "pending",
     };
     this.items.push(item);
