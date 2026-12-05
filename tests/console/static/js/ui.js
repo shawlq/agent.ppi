@@ -665,7 +665,7 @@ export function setupUI({ queue, onAgentLoaded }) {
       agentSelect.innerHTML = "";
       const placeholder = document.createElement("option");
       placeholder.value = "";
-      placeholder.textContent = list.length ? "选择 *_agent…" : "未发现 agent";
+      placeholder.textContent = list.length ? "选择 agent…" : "未发现 agent";
       agentSelect.appendChild(placeholder);
       for (const a of list) {
         const opt = document.createElement("option");
@@ -675,8 +675,8 @@ export function setupUI({ queue, onAgentLoaded }) {
       }
       if (prev && list.some((a) => a.name === prev)) {
         agentSelect.value = prev;
-      } else if (list.some((a) => a.name === "sim_agent")) {
-        agentSelect.value = "sim_agent";
+      } else if (list.some((a) => a.name === "ppi_agent")) {
+        agentSelect.value = "ppi_agent";
       }
     } catch (err) {
       showToast(String(err.message || err), { title: "列举 Agent 失败", kind: "err" });
@@ -686,7 +686,7 @@ export function setupUI({ queue, onAgentLoaded }) {
   async function loadSelectedAgent() {
     const name = agentSelect.value;
     if (!name) {
-      showToast("请先在右上角选择 *_agent", { title: "未选择 Agent", kind: "err" });
+      showToast("请先在右上角选择 agent", { title: "未选择 Agent", kind: "err" });
       return;
     }
     agentLoadBtn.disabled = true;
@@ -726,10 +726,7 @@ export function setupUI({ queue, onAgentLoaded }) {
       }
       robotMeta.textContent = `agent ${name} · ip ${host || "?"} · mode ${data.mode || "?"}`;
       if (hintBar) {
-        hintBar.textContent =
-          name === "sim_agent"
-            ? "sim_agent · /sim_dog/command → 本地仿真"
-            : "ppi_agent · 先手动调舵机偏差，再测运动";
+        hintBar.textContent = "ppi_agent · 先手动调舵机偏差，再测运动";
       }
       if (!data.connect_error) {
         setStatus(`已加载 ${name}（${data.actions || 0} 个动作）· ip ${host}`, "ok");
@@ -765,17 +762,6 @@ export function setupUI({ queue, onAgentLoaded }) {
       if (!data.agent) {
         healthDot.classList.add("err");
         healthText.textContent = "未加载 Agent";
-      } else if (data.agent === "sim_agent") {
-        if (rosOk && videoOk) {
-          healthDot.classList.add("ok");
-          healthText.textContent = "sim 网关 + 头载相机正常";
-        } else if (rosOk) {
-          healthDot.classList.add("warn");
-          healthText.textContent = "sim 网关正常 · 请打开仿真页以生成摄像头";
-        } else {
-          healthDot.classList.add("err");
-          healthText.textContent = "sim 未连通 · 请先启动 tests/sim";
-        }
       } else if (data.mode === "mock") {
         healthDot.classList.add("warn");
         healthText.textContent = "mock · 队列可演示，无真机";

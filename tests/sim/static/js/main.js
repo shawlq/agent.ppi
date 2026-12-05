@@ -98,7 +98,7 @@ async function main() {
     queue,
   });
 
-  // Receive ROS-shaped commands from console/sim_agent via local gateway.
+  // Receive ROS-shaped commands via local gateway.
   function connectCommandSocket() {
     const proto = location.protocol === "https:" ? "wss" : "ws";
     const url = `${proto}://${location.host}/ws/commands`;

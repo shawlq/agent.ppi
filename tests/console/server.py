@@ -1,4 +1,4 @@
-"""PuppyPi Web Console — load agents from src/agents/*_agent, camera + action queue."""
+"""PuppyPi Web Console — load agent from src/, camera + action queue."""
 
 from __future__ import annotations
 
@@ -22,7 +22,8 @@ from pydantic import BaseModel, Field
 
 ROOT = Path(__file__).resolve().parent
 REPO_ROOT = ROOT.parents[1]
-AGENTS_ROOT = REPO_ROOT / "src" / "agents"
+SRC_ROOT = REPO_ROOT / "src"
+AGENT_NAME = "ppi_agent"
 STATIC = ROOT / "static"
 CONFIGS = ROOT / "configs"
 
@@ -40,23 +41,17 @@ def _mode() -> str:
 
 
 def _list_agents() -> list[dict[str, str]]:
-    if not AGENTS_ROOT.is_dir():
+    proxy_path = SRC_ROOT / "proxy" / "proxy.json"
+    client_path = SRC_ROOT / "client.py"
+    if not proxy_path.is_file() or not client_path.is_file():
         return []
-    items: list[dict[str, str]] = []
-    for path in sorted(AGENTS_ROOT.iterdir()):
-        if not path.is_dir():
-            continue
-        if not path.name.endswith("_agent"):
-            continue
-        proxy_path = path / "proxy" / "proxy.json"
-        if not proxy_path.is_file():
-            continue
-        items.append({"name": path.name, "path": str(path)})
-    return items
+    return [{"name": AGENT_NAME, "path": str(SRC_ROOT)}]
 
 
 def _load_agent_module(agent_name: str):
-    client_path = AGENTS_ROOT / agent_name / "src" / "client.py"
+    if agent_name != AGENT_NAME:
+        raise FileNotFoundError(f"unknown agent: {agent_name}")
+    client_path = SRC_ROOT / "client.py"
     if not client_path.is_file():
         raise FileNotFoundError(f"missing client: {client_path}")
     mod_name = f"agent_client_{agent_name}"
@@ -223,7 +218,13 @@ class AgentLoadError(Exception):
 
 
 async def load_agent(app: FastAPI, agent_name: str) -> dict[str, Any]:
-    agent_dir = AGENTS_ROOT / agent_name
+    if agent_name != AGENT_NAME:
+        raise AgentLoadError(
+            "未知 Agent",
+            f"仅支持 {AGENT_NAME}，收到: {agent_name}",
+        )
+
+    agent_dir = SRC_ROOT
     proxy_path = agent_dir / "proxy" / "proxy.json"
     if not proxy_path.is_file():
         raise AgentLoadError(
@@ -251,16 +252,12 @@ async def load_agent(app: FastAPI, agent_name: str) -> dict[str, Any]:
     except Exception as e:
         raise AgentLoadError(
             "client 脚本异常",
-            f"加载 {agent_name}/src/client.py 失败\n"
+            f"加载 {agent_name} client.py 失败\n"
             f"{type(e).__name__}: {e}",
         ) from e
 
     mode = _mode()
-    # sim_agent ignores CONSOLE_MODE; ppi uses ros|mock.
-    if agent_name == "sim_agent":
-        client_mode = "sim"
-    else:
-        client_mode = mode
+    client_mode = mode
 
     try:
         create_client = getattr(module, "create_client")
@@ -279,7 +276,7 @@ async def load_agent(app: FastAPI, agent_name: str) -> dict[str, Any]:
     app.state.actions = {
         "actions": _enrich_actions(list(proxy.get("actions") or []))
     }
-    app.state.mode = client_mode if agent_name == "sim_agent" else mode
+    app.state.mode = mode
     app.state.robot = _proxy_to_robot_view(proxy, agent_name, app.state.mode)
     app.state.client = new_client
 
@@ -767,42 +764,24 @@ async def api_health(request: Request) -> JSONResponse:
     video_ok = False
     video_url = None
 
-    if request.app.state.mode == "mock" and agent_name != "sim_agent":
+    if request.app.state.mode == "mock":
         video_ok = True
         video_url = "/static/img/placeholder.svg"
-    elif agent_name in ("ppi_agent", "sim_agent"):
-        web_video_port = (
-            robot.get("web_video_port")
-            or robot.get("sim_http_port")
-            or (8765 if agent_name == "sim_agent" else 8080)
-        )
+    elif agent_name == AGENT_NAME:
+        web_video_port = robot.get("web_video_port") or 8080
         video_url = f"http://{host}:{web_video_port}/stream?topic={image_topic}"
-        if agent_name == "sim_agent":
-            # Prefer sim health.image_ok (fresh head-camera frame).
-            video_ok = bool(ros_info.get("image_ok"))
-            if not video_ok and ros_info.get("ok"):
-                try:
-                    async with httpx.AsyncClient(timeout=1.0) as http:
-                        r = await http.get(
-                            f"http://{host}:{web_video_port}/api/health"
-                        )
-                        if r.status_code == 200:
-                            video_ok = bool(r.json().get("image_ok"))
-                except Exception:
-                    video_ok = False
-        else:
-            try:
-                async with httpx.AsyncClient(timeout=2.0) as http:
-                    r = await http.get(f"http://{host}:{web_video_port}/")
-                    video_ok = r.status_code < 500
-            except Exception:
-                video_ok = False
+        try:
+            async with httpx.AsyncClient(timeout=2.0) as http:
+                r = await http.get(f"http://{host}:{web_video_port}/")
+                video_ok = r.status_code < 500
+        except Exception:
+            video_ok = False
     else:
         video_ok = False
         video_url = None
 
     ok = bool(ros_info.get("ok"))
-    if agent_name == "ppi_agent" and request.app.state.mode != "mock":
+    if agent_name == AGENT_NAME and request.app.state.mode != "mock":
         ok = ok and video_ok
 
     return JSONResponse(
@@ -823,14 +802,7 @@ async def camera_stream(request: Request):
     agent_name = request.app.state.agent_name
     mode = request.app.state.mode
 
-    if agent_name is None or (mode == "mock" and agent_name != "sim_agent"):
-        return FileResponse(
-            STATIC / "img" / "placeholder.svg",
-            media_type="image/svg+xml",
-            headers={"Cache-Control": "no-cache"},
-        )
-
-    if agent_name not in ("ppi_agent", "sim_agent"):
+    if agent_name is None or mode == "mock" or agent_name != AGENT_NAME:
         return FileResponse(
             STATIC / "img" / "placeholder.svg",
             media_type="image/svg+xml",
@@ -839,14 +811,11 @@ async def camera_stream(request: Request):
 
     robot = request.app.state.robot
     topics = robot.get("topics") or {}
-    default_topic = (
-        "/sim_dog/image_raw" if agent_name == "sim_agent" else "/usb_cam/image_raw"
+    image_topic = (
+        topics.get("image") or robot.get("image_topic") or "/usb_cam/image_raw"
     )
-    image_topic = topics.get("image") or robot.get("image_topic") or default_topic
     host = robot.get("robot_host") or robot.get("ip")
-    port = robot.get("web_video_port") or robot.get("sim_http_port") or (
-        8765 if agent_name == "sim_agent" else 8080
-    )
+    port = robot.get("web_video_port") or 8080
     url = f"http://{host}:{port}/stream?topic={image_topic}"
 
     client = httpx.AsyncClient(timeout=None)

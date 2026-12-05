@@ -31,7 +31,7 @@
 
 | 仓库 | 角色 | 关键路径 |
 |------|------|----------|
-| `agent/ppi` | 领域插件 | `src/agents/ppi_agent/`、`src/agents/sim_agent/` |
+| `agent/ppi` | 领域插件 | `src/`（`client.py`、`runtime_plugin.py`、`proxy/` 等） |
 | `agent/runtime` | 生命循环框架 | `src/loop.py`、`executor.py`、`context.py`、`service.py` |
 
 `ppi_agent` **没有**自己的 while 主循环；通过 `runtime_plugin.build_agent_spec()` 注册到 runtime 的 `AgentSpec`，由 `ThinkLoop` 驱动。
@@ -117,7 +117,7 @@ ThinkLoop._one_round @ think_hz=0.2
 | 主循环 | 每轮图→VLM→fuse→LLM→parse→replace | `runtime/src/loop.py` |
 | 动作执行 | 串行队列；`replace` 清 pending，**不打断**正在跑的动作 | `runtime/src/executor.py` |
 | LLM 输出 | 强制 3～5 个底层 `function` | `ppi_agent/prompts/action_prompt.md` |
-| 运动 | velocity 开环：发速→sleep→停 | `ppi_agent/src/client.py` `_run_velocity` |
+| 运动 | velocity 开环：发速→sleep→停 | `src/client.py` `_run_velocity` |
 | 转向 | `angle_deg` 按 `cost×(angle/90)` 开环标定，无闭环 | 同上 |
 | IMU / 里程计 | **无** | — |
 | 距离控制 | **无** `distance_m`，仅 `cost_time_sec` | `proxy/proxy.json` |
@@ -569,7 +569,7 @@ sequenceDiagram
 
 ## 6. 分阶段实施计划
 
-落地策略：**以 `agent/runtime` 扩展框架为主，`ppi_agent`/`sim_agent` 改 Prompt、解析与 Client 适配。**
+落地策略：**以 `agent/runtime` 扩展框架为主，本仓库 `src/` 改 Prompt、解析与 Client 适配。**
 
 ---
 
@@ -580,8 +580,7 @@ sequenceDiagram
 **涉及 / 修改文件：**
 - `runtime/src/executor.py` — cancel、结果回写、可中断 wait
 - `runtime/src/loop.py` / `__main__.py` / `service.py` — 接线预留
-- `ppi/src/agents/ppi_agent/src/client.py` — `stop_velocity`、可取消 sleep、可选短脉冲 API
-- `ppi/src/agents/sim_agent/src/client.py` — 对等 cancel/stop
+- `ppi/src/client.py` — `stop_velocity`、可取消 sleep、可选短脉冲 API
 - `ppi/.../proxy/proxy.json` — 文档化标定参数（可不改动作表结构）
 
 **新增文件：**
@@ -603,7 +602,6 @@ sequenceDiagram
 **测试用例：**
 - mock client：请求 0.8m → 多次 forward，总 duration 符合标定
 - cancel 中途 → status=CANCELLED，不再发后续脉冲
-- sim_agent：连续前进视觉上不「一步一停等 LLM」
 
 **验收：** 测试场景 1（连续前进）、场景 2（非固定角度，至少支持任意 `angle_deg`）。
 
@@ -671,12 +669,11 @@ sequenceDiagram
 **目标：** LLM 只出高层行为目标；禁止随机表演。
 
 **修改文件：**
-- `ppi_agent/prompts/action_prompt.md` → 改为 `decision_prompt.md`（或同文件重写）
-- `ppi_agent/prompts/identity.md` — 性格保留，去掉「凑动作」暗示
-- `ppi_agent/prompts/env_template.md` — 增加 `free_space` / `hazards`
-- `ppi_agent/fuse.py` — 注入 WorldState / 当前任务 / 事件
-- `ppi_agent/parse_actions.py` → 新增 `parse_decision.py`（可同文件双函数）
-- `sim_agent` 对应文件同步
+- `src/prompts/action_prompt.md` → 改为 `decision_prompt.md`（或同文件重写）
+- `src/prompts/identity.md` — 性格保留，去掉「凑动作」暗示
+- `src/prompts/env_template.md` — 增加 `free_space` / `hazards`
+- `src/fuse.py` — 注入 WorldState / 当前任务 / 事件
+- `src/parse_actions.py` → 新增 `parse_decision.py`（可同文件双函数）
 - `runtime` 配置：删除硬性 `min_actions=3`
 
 **核心：** 严格校验 `LLMDecision`；非法不执行；不允许底层 function 列表。
@@ -713,7 +710,7 @@ sequenceDiagram
 **目标：** 八大场景验收；标定调参；文档收尾。
 
 **工作：**
-- mock 集成测试 + sim_agent 联调 + 真机（可选）清单
+- mock 集成测试 + 真机（可选）清单
 - 调 `motion_calibration.json`、safety 阈值、think 门控
 - 更新 `docs/design.md` 交叉引用本 Plan
 - 确认双 agent（ppi/sim）行为一致
@@ -761,16 +758,12 @@ sequenceDiagram
 
 | 文件 | Phase | 说明 |
 |------|-------|------|
-| `src/agents/ppi_agent/src/client.py` | 1–2 | stop/cancel、可中断 velocity |
-| `src/agents/sim_agent/src/client.py` | 1–2 | 对等 |
-| `src/agents/ppi_agent/prompts/*` | 4 | decision + env + identity |
-| `src/agents/sim_agent/prompts/*` | 4 | 同步 |
-| `src/agents/ppi_agent/fuse.py` | 4–5 | WorldState 上下文 |
-| `src/agents/sim_agent/fuse.py` | 4–5 | 同步 |
-| `src/agents/ppi_agent/parse_actions.py` | 4 | `parse_decision` |
-| `src/agents/sim_agent/parse_actions.py` | 4 | 同步 |
-| `src/agents/*/runtime_plugin.py` | 4 | 注册新回调 |
-| `src/agents/*/tests/*` | 4 | 决策解析单测 |
+| `src/client.py` | 1–2 | stop/cancel、可中断 velocity |
+| `src/prompts/*` | 4 | decision + env + identity |
+| `src/fuse.py` | 4–5 | WorldState 上下文 |
+| `src/parse_actions.py` | 4 | `parse_decision` |
+| `src/runtime_plugin.py` | 4 | 注册新回调 |
+| `src/tests/*` | 4 | 决策解析单测 |
 | `docs/PUPPYPI_AGENT_RUNTIME_PLAN.md` | 文档 | 本文件 |
 | `docs/design.md` | 6 | 增加指向本 Plan 的说明（可选） |
 
@@ -813,8 +806,7 @@ sequenceDiagram
 ### 8.3 联调顺序
 
 1. `client_mode=mock` + mock VLM/LLM  
-2. `sim_agent`  
-3. `ppi_agent` + ros（真机，保守距离）
+2. `ppi_agent` + ros（真机，保守距离）
 
 ---
 

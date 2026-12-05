@@ -26,7 +26,7 @@ def _load_module(mod_name: str, path: Path):
 
 
 def _load_model_package():
-    """Load model/ as a uniquely named package so both agents can coexist."""
+    """Load model/ as a uniquely named package for the runtime plugin."""
     pkg_name = f"{_PREFIX}_model"
     if pkg_name not in sys.modules:
         pkg = types.ModuleType(pkg_name)
@@ -38,7 +38,7 @@ def _load_model_package():
 
 
 def _load_create_client():
-    module = _load_module(f"{_PREFIX}_client", _ROOT / "src" / "client.py")
+    module = _load_module(f"{_PREFIX}_client", _ROOT / "client.py")
     return module.create_client
 
 

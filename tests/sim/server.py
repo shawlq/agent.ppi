@@ -15,10 +15,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 ROOT = Path(__file__).resolve().parent
-REPO_ROOT = ROOT.parents[1]
 CONFIGS = ROOT / "configs"
 STATIC = ROOT / "static"
-SIM_PROXY = REPO_ROOT / "src" / "agents" / "sim_agent" / "proxy" / "proxy.json"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("sim")
@@ -35,19 +33,10 @@ def _load_json(path: Path) -> Any:
 
 
 def _actions_payload() -> dict[str, Any]:
-    if SIM_PROXY.is_file():
-        proxy = _load_json(SIM_PROXY)
-        return {"actions": list(proxy.get("actions") or [])}
     return _load_json(CONFIGS / "actions.json")
 
 
 def _image_topic_from_proxy() -> str:
-    if SIM_PROXY.is_file():
-        proxy = _load_json(SIM_PROXY)
-        topics = proxy.get("topics") or {}
-        topic = topics.get("image")
-        if isinstance(topic, str) and topic.strip():
-            return topic.strip()
     return IMAGE_TOPIC
 
 
